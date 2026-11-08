@@ -101,6 +101,19 @@ func listenAndServe(addr *sctp.SCTPAddr, handler NGAPHandler, sctpConfig *sctp.S
 			continue
 		}
 
+		// Disable Nagle on this accepted NGAP association before handling traffic.
+		if err := newConn.SetNoDelay(1); err != nil {
+			logger.NgapLog.Errorf("Set SCTP_NODELAY failed: %v", err)
+			_ = newConn.Close()
+			continue
+		}
+		if value, err := newConn.GetNoDelay(); err != nil || value != 1 {
+			logger.NgapLog.Errorf("Verify SCTP_NODELAY failed: value=%d err=%v", value, err)
+			_ = newConn.Close()
+			continue
+		}
+		logger.NgapLog.Infof("SCTP_NODELAY=1 verified on accepted connection from %s", newConn.RemoteAddr())
+
 		var info *sctp.SndRcvInfo
 		if infoTmp, errGetDefaultSentParam := newConn.GetDefaultSentParam(); errGetDefaultSentParam != nil {
 			logger.NgapLog.Errorf("Get default sent param error: %+v, accept failed", errGetDefaultSentParam)

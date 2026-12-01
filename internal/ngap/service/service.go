@@ -10,7 +10,9 @@ import (
 
 	"github.com/free5gc/sctp"
 	"github.com/nycu-ucr/amf/internal/logger"
+	"github.com/nycu-ucr/amf/internal/ngap/transportcodec"
 	"github.com/nycu-ucr/amf/pkg/factory"
+	n2 "github.com/nycu-ucr/l25gc-n2-transport"
 	"github.com/nycu-ucr/ngap"
 )
 
@@ -48,6 +50,10 @@ func NewSctpConfig(cfg *factory.Sctp) *sctp.SocketConfig {
 }
 
 func Run(addresses []string, port int, handler NGAPHandler, sctpConfig *sctp.SocketConfig) {
+	if err := n2.InitTrace(); err != nil {
+		logger.NgapLog.Errorf("N2 trace: %v", err)
+		return
+	}
 	ips := []net.IPAddr{}
 
 	for _, addr := range addresses {
@@ -168,7 +174,6 @@ func listenAndServe(addr *sctp.SCTPAddr, handler NGAPHandler, sctpConfig *sctp.S
 			logger.NgapLog.Debugf("Set read timeout: %+v", readTimeout)
 		}
 		logger.NgapLog.Infof("[AMF] SCTP Accept from: %+v", newConn.RemoteAddr())
-		connections.Store(newConn, newConn)
 
 		go handleConnection(newConn, readBufSize, handler)
 	}
@@ -201,6 +206,10 @@ func Stop() {
 }
 
 func handleConnection(conn *sctp.SCTPConn, bufsize uint32, handler NGAPHandler) {
+	logical := n2.NewKernelConn(conn, transportcodec.Classify, func(b []byte, stream uint16) (int, error) {
+		return conn.SCTPWrite(b, &sctp.SndRcvInfo{PPID: ngap.PPID, Stream: stream})
+	})
+	connections.Store(logical, logical)
 	defer func() {
 		if p := recover(); p != nil {
 			// Print stack for panic to log. Fatalf() will let program exit.
@@ -211,18 +220,19 @@ func handleConnection(conn *sctp.SCTPConn, bufsize uint32, handler NGAPHandler) 
 		if err := conn.Close(); err != nil && err != syscall.EBADF {
 			logger.NgapLog.Errorf("close connection error: %+v", err)
 		}
-		connections.Delete(conn)
+		connections.Delete(logical)
 	}()
 
 	for {
 		buf := make([]byte, bufsize)
 
 		n, info, notification, err := conn.SCTPRead(buf)
+		end := n2.MonotonicNS()
 		if err != nil {
 			switch err {
 			case io.EOF, io.ErrUnexpectedEOF:
 				logger.NgapLog.Debugln("Read EOF from client")
-				handler.HandleConnectionError(conn)
+				handler.HandleConnectionError(logical)
 				return
 			case syscall.EAGAIN:
 				logger.NgapLog.Debugln("SCTP read timeout")
@@ -236,14 +246,14 @@ func handleConnection(conn *sctp.SCTPConn, bufsize uint32, handler NGAPHandler) 
 					conn.RemoteAddr(),
 					err,
 				)
-				handler.HandleConnectionError(conn)
+				handler.HandleConnectionError(logical)
 				return
 			}
 		}
 
 		if notification != nil {
 			if handler.HandleNotification != nil {
-				handler.HandleNotification(conn, notification)
+				handler.HandleNotification(logical, notification)
 			} else {
 				logger.NgapLog.Warnf("Received sctp notification[type 0x%x] but not handled", notification.Type())
 			}
@@ -252,12 +262,19 @@ func handleConnection(conn *sctp.SCTPConn, bufsize uint32, handler NGAPHandler) 
 				logger.NgapLog.Warnln("Received SCTP PPID != 60, discard this packet")
 				continue
 			}
+			// The pinned SCTP API's PPID constant is network-order; it was
+			// checked above. Normalize it for the common wire-level validator.
+			if err := n2.ValidateKernelReceive(transportcodec.Classify, buf[:n], 60, info.Stream, end); err != nil {
+				logger.NgapLog.Errorf("N2 receive validation: %v", err)
+				handler.HandleConnectionError(logical)
+				return
+			}
 
 			logger.NgapLog.Tracef("Read %d bytes", n)
 			logger.NgapLog.Tracef("Packet content:\n%+v", hex.Dump(buf[:n]))
 
 			// TODO: concurrent on per-UE message
-			handler.HandleMessage(conn, buf[:n])
+			handler.HandleMessage(logical, buf[:n])
 		}
 	}
 }
